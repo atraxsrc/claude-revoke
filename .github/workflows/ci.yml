@@ -50,7 +50,7 @@ jobs:
           - image: fedora:latest
             install: dnf install -y ./dist/*.rpm desktop-file-utils
           - image: archlinux:latest
-            install: pacman -Sy --noconfirm && pacman -U --noconfirm ./dist/*.pkg.tar.zst && pacman -S --noconfirm desktop-file-utils
+            install: pacman -Syu --noconfirm && pacman -U --noconfirm ./dist/*.pkg.tar.zst && pacman -S --noconfirm desktop-file-utils
     container: ${{ matrix.image }}
     env:
       EXPECTED: claude-revoke ${{ needs.build.outputs.version }}
