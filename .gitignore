@@ -4,5 +4,6 @@ __pycache__/
 .claude-revoke-quarantine/
 dist/
 .superpowers/
+docs/superpowers/
 .claude/
 .mcp.json
