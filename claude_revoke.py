@@ -77,26 +77,46 @@ DENY_RULES = [
     "Read(**/*.key)", "Read(**/id_rsa*)", "Read(**/id_ed25519*)",
 ]
 
-# Commands that make an allow rule risky when a wildcard lets Claude pick the
-# arguments. The first group follows what Claude Code itself drops in auto mode as
-# "arbitrary code execution" (interpreters, runners, package-manager run commands);
-# git is there because `git -c` can run any program.
-RISKY_COMMANDS = [e.split() for e in (
-    "bash", "sh", "zsh", "dash", "fish", "ksh", "eval", "exec", "source", "env", "xargs",
-    "python", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript", "pwsh",
-    "npx", "bunx", "uvx", "npm run", "npm exec", "npm x", "pnpm run", "pnpm exec", "pnpm dlx",
-    "yarn run", "yarn exec", "yarn dlx", "uv run", "uv tool run", "pipx run",
-    "docker run", "docker exec", "docker compose run", "docker compose exec", "podman run", "podman exec",
-    "devbox run", "direnv exec", "mise exec", "git",
-    # deletes or overwrites anything
+# Bash allow rules: which commands make a rule risky when its wildcard is still open.
+# The basis is what Claude Code itself drops in auto mode as "arbitrary code execution"
+# (interpreters, runners, wrappers, package-manager run commands), plus root, deleting and network.
+#
+# Risky with any wildcard: a * matches spaces too, so "rm build/*" also allows "rm build/x ~/other".
+ALWAYS_RISKY = {
+    "sudo", "doas", "su", "pkexec", "eval",
     "rm", "shred", "dd",
-    # sends or fetches anything
-    "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet",
-)]
-ROOT_COMMANDS = ("sudo", "doas", "su", "pkexec")     # risky with any wildcard at all
-# Claude Code strips these before matching, so the rule is about what follows them.
-WRAPPERS = {"timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "noglob"}
-INFO_FLAGS = {"--version", "-V", "--help", "-h"}
+    "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet", "ftp",
+}
+# Fine once the script (or python -m module) is fixed.
+INTERPRETERS = {
+    "bash", "sh", "zsh", "dash", "fish", "ksh", "source", ".", "python", "pypy", "node", "tsx", "ts-node",
+    "perl", "ruby", "php", "lua", "osascript", "pwsh", "powershell",
+}
+MODULES_THAT_RUN_CODE = {"pdb", "timeit", "code", "runpy", "trace", "profile", "cProfile"}
+# Commands that start another command, with their options that take a value: judged by what they start.
+WRAPPERS = {
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "time": {"-f", "-o"}, "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e"}, "nohup": set(), "command": set(), "builtin": set(), "noglob": set(),
+    "exec": {"-a"}, "env": {"-u", "-C", "--unset", "--chdir"},
+    "xargs": {"-n", "-P", "-I", "-L", "-d", "-a", "-s", "-E"},
+    "npx": None, "bunx": None, "uvx": None,      # None: not known, assume every option takes one
+}
+# Subcommands that run something. SCRIPT: fine once a script name is fixed. A number: that many
+# arguments (container, folder), then a command to judge. RISKY: never fine.
+SCRIPT, RISKY = "script", "risky"
+_CONTAINER = {"run": 1, "exec": 1}
+RUNNERS = {
+    "npm": {"run": SCRIPT, "run-script": SCRIPT, "exec": 0, "x": 0}, "pnpm": {"run": SCRIPT, "exec": 0, "dlx": 0},
+    "yarn": {"run": SCRIPT, "exec": 0, "dlx": 0}, "bun": {"run": SCRIPT, "x": 0, "exec": RISKY, "repl": RISKY},
+    "deno": {"run": SCRIPT, "task": SCRIPT, "eval": RISKY, "repl": RISKY},
+    "uv": {"run": 0, "tool": "uv tool"}, "uv tool": {"run": 0}, "pipx": {"run": 0}, "poetry": {"run": 0}, "pipenv": {"run": 0},
+    "docker": {**_CONTAINER, "compose": "docker compose", "container": "docker container"},
+    "docker compose": _CONTAINER, "docker container": _CONTAINER, "podman": _CONTAINER,
+    "devbox": {"run": 0}, "direnv": {"exec": 1}, "mise": {"exec": 0, "x": 0},
+}
+# Options known to take no value, so that the word after them is the script or command.
+PLAIN_OPTIONS = {"-u", "-B", "-x", "-y", "--yes", "--rm", "-i", "-t", "-it", "-ti", "-d", "-T", "--init", "--silent"}
+GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
 
 
 def _token(prefix, rest):
@@ -167,14 +187,15 @@ class Secret:
 
 # --------------------------------------------------------------------------- helpers
 def printable(s):
-    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", s)
+    """s without terminal escapes, text-direction tricks and characters that can't be printed."""
+    return re.sub("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]", "?", s)
 
 
 def load_json(p):
     try:
         with open(p, "r", encoding="utf-8") as fh:
             return json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):     # RecursionError: absurdly deep nesting
         return None
 
 
@@ -186,7 +207,7 @@ def load_editable(p):
             data = json.loads(fh.read().strip() or "{}")
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -285,32 +306,81 @@ def is_broad_command(pattern):
     literal = pattern.split("*", 1)[0]
     if pattern.endswith(":*") and pattern.count("*") == 1:      # "cmd:*" means "cmd *"
         literal = literal[:-1] + " "
-    partial = literal != "" and not literal[-1].isspace()       # "py*" also matches python
-    words = literal.split()
-    if words[:2] == ["command", "-v"]:                          # only looks a command up
-        return False
-    wrapped = False
-    while words and (re.match(r"^\w+=", words[0]) or words[0] in WRAPPERS
-                     or (wrapped and re.match(r"^(-\S+|\d+\w?)$", words[0]))):
-        wrapped = wrapped or words[0] in WRAPPERS
-        words.pop(0)
+    # In "py*" the last word is only a beginning: it also matches python.
+    return runs_anything(literal.split(), literal != "" and not literal[-1].isspace())
+
+
+def skip_options(words, takes_value=None):
+    """words without the options in front. takes_value: the options followed by a value.
+    None means unknown, and then the next word is assumed to be a value, not a fixed command."""
+    i = 0
+    while i < len(words) and words[i].startswith("-"):
+        w = words[i]
+        i += 1
+        if w == "--":
+            break
+        if "=" not in w and (w in takes_value if takes_value is not None else w not in PLAIN_OPTIONS):
+            i += 1
+    return words[i:]
+
+
+def runs_anything(words, partial):
+    """Can the command that starts with these fixed words still run anything? When in doubt, yes.
+    partial: the last word is only the beginning of a word."""
+    while words and re.match(r"^\w+=", words[0]):
+        words = words[1:]
     if not words:
         return True
-    if partial and len(words) == 1 and "/" in words[0]:         # any program in a folder
+    prog = re.sub(r"(?<=[a-z])[\d.]+$", "", os.path.basename(words[0]))      # .venv/bin/python3.12
+    if partial and len(words) == 1:
+        return "/" in words[0] or any(name.startswith(prog) for name in
+                                      (*ALWAYS_RISKY, *INTERPRETERS, *WRAPPERS, *RUNNERS, "git"))
+    rest = words[1:]
+    if prog in ALWAYS_RISKY:
         return True
-    words[0] = re.sub(r"(?<=[a-z])[\d.]+$", "", os.path.basename(words[0]))   # .venv/bin/python3.12
-    if words[0] in ROOT_COMMANDS:
-        return True
-    for cmd in RISKY_COMMANDS + [[c] for c in ROOT_COMMANDS]:
-        if partial and " ".join(cmd).startswith(" ".join(words)):
+    if rest[:1] in (["--version"], ["--help"]) or (prog == "command" and rest[:1] in (["-v"], ["-V"])):
+        return False
+    if prog in WRAPPERS:
+        if prog == "env" and any(w.startswith(("-S", "--split-string")) for w in rest):
             return True
-        if words == cmd[:len(words)]:
+        rest = skip_options(rest, WRAPPERS[prog])
+        return runs_anything(rest[1:] if prog == "timeout" else rest, partial)      # timeout 60 cmd
+    if prog in INTERPRETERS:
+        return not names_script(prog, rest, partial)
+    if prog == "git":           # git -c can start any program, so the subcommand has to be fixed
+        return not skip_options(rest, GIT_VALUE_OPTIONS)
+    while prog in RUNNERS:
+        rest = skip_options(rest)
+        if not rest:
             return True
-        rest = words[len(cmd):]
-        if (words[:len(cmd)] == cmd and not INFO_FLAGS.intersection(rest)
-                and all(w.startswith("-") or w.isupper() for w in rest)):   # isupper: curl -X POST
+        sub, rest = rest[0], rest[1:]
+        if partial and not rest:
+            return any(name.startswith(sub) for name in RUNNERS[prog])
+        how = RUNNERS[prog].get(sub)
+        if how is None:
+            return False
+        if how == RISKY:
             return True
+        if how == SCRIPT:
+            return not skip_options(rest)
+        if isinstance(how, int):
+            command = rest[rest.index("--") + 1:] if "--" in rest else skip_options(rest)[how:]
+            return runs_anything(command, partial)
+        prog = how
     return False
+
+
+def names_script(prog, rest, partial):
+    """True when an interpreter's fixed words settle which script or module it runs."""
+    while rest and rest[0].startswith("-"):
+        w = rest[0]
+        if w == "-m" and prog in ("python", "pypy"):
+            return len(rest) > (2 if partial else 1) and rest[1] not in MODULES_THAT_RUN_CODE
+        # -c, -e, -lc, -pe, --eval: code on the command line
+        if w == "-" or re.match(r"^-[A-Za-z]*[ceEp]|^--(eval|print|command)", w):
+            return False
+        rest = rest[1:] if "=" in w or w in PLAIN_OPTIONS else rest[2:]
+    return len(rest) > (1 if partial else 0)
 
 
 # Settings that name a command Claude Code runs by itself.
@@ -581,11 +651,17 @@ def scan_settings(roots, cj=None, secret_scan=True):
     items, seen = [], set()
 
     def add(f, make):
-        if f.is_file() and f not in seen:
-            seen.add(f)
-            item = make(f)
-            if item:
-                items.append(item)
+        if f in seen:
+            return
+        seen.add(f)
+        try:
+            item = make(f) if f.is_file() else None
+        except Exception as e:      # one odd file in some cloned repo must not hide all the others
+            item = Item("settings", str(f), f"{f.parent}  [{f.name}]", "ERROR",
+                        [f"File: {f}", f"This file could not be checked ({type(e).__name__}). Look at it yourself."],
+                        risky=True)
+        if item:
+            items.append(item)
 
     claude_dir = CLAUDE_DIR.resolve() if CLAUDE_DIR.exists() else CLAUDE_DIR
     for root in roots:
@@ -868,11 +944,11 @@ def apply_plan(plan):
     log.append("")
     if not manifest["moves"] and not manifest["edits"]:
         log.append("Nothing was changed.")
-        return log
+        return [printable(line) for line in log]
     log.append(f"Everything removed is in {qdir}")
     log.append(f"Undo:  {sys.argv[0]} --restore {qdir}")
     log.append(f"Once you're sure, delete it for good:  rm -rf {qdir}")
-    return log
+    return [printable(line) for line in log]
 
 
 def put_back(data, e):
@@ -922,9 +998,12 @@ def merge_back(src, dest, dry_run):
 
 
 def restore(qdir, dry_run=False):
+    def say(line):
+        print(printable(line))
+
     qdir = Path(qdir)
     if dry_run:
-        print("Dry run: nothing will be changed.")
+        say("Dry run: nothing will be changed.")
     manifest = load_json(qdir / "manifest.json")
     if not isinstance(manifest, dict):
         sys.exit(f"No manifest.json in {qdir}")
@@ -934,29 +1013,29 @@ def restore(qdir, dry_run=False):
         # again, so those are merged; nothing written since is ever overwritten.
         if src.is_dir() and dest.is_dir():
             moved, kept = merge_back(src, dest, dry_run)
-            print(("Would put " if dry_run else "OK   put ") + f"{moved} item(s) back into {dest}"
+            say(("Would put " if dry_run else "OK   put ") + f"{moved} item(s) back into {dest}"
                   + (f", {kept} newer one(s) kept (old copies stay in {src})" if kept else ""))
             continue
         if src.is_file() and dest.is_file() and dest.name == "history.jsonl":
             if dry_run:
-                print(f"Would put the older entries back into {dest}")
+                say(f"Would put the older entries back into {dest}")
                 continue
             old = src.read_bytes()
             if old and not old.endswith(b"\n"):
                 old += b"\n"
             write_atomic(dest, old + dest.read_bytes())
             src.unlink()
-            print(f"OK   put the older entries back into {dest}")
+            say(f"OK   put the older entries back into {dest}")
             continue
         if dest.exists():
-            print(f"SKIP {dest} already exists")
+            say(f"SKIP {dest} already exists")
             continue
         if dry_run:
-            print(f"Would restore {dest}")
+            say(f"Would restore {dest}")
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest))
-        print(f"OK   restored {dest}")
+        say(f"OK   restored {dest}")
     # Removed JSON entries go back into the file as it is NOW, so whatever Claude
     # Code wrote since the run is kept. The full backup is only used when the
     # file is gone or unreadable, or for 0.1.0 manifests that have no "edits".
@@ -971,22 +1050,22 @@ def restore(qdir, dry_run=False):
                 n = sum(put_back(data, e) for e in edits.get(file, []))
                 what = f"put {n} entr{'y' if n == 1 else 'ies'} back into {file}"
                 if dry_run:
-                    print("Would " + what)
+                    say("Would " + what)
                 else:
                     write_json_atomic(Path(file), data)
-                    print("OK   " + what)
+                    say("OK   " + what)
                 # Up to 0.4.0 a file that was not valid JSON got replaced instead of refused.
                 if file in backups and load_editable(backups[file]) is None:
-                    print(f"NOTE {file} was not valid JSON before that run. "
+                    say(f"NOTE {file} was not valid JSON before that run. "
                           f"Its original text is in {backups[file]}")
                 continue
         if file in backups and dry_run:
-            print(f"Would restore {file} from backup")
+            say(f"Would restore {file} from backup")
         elif file in backups:
             shutil.copy2(backups[file], file)
-            print(f"OK   restored {file} from backup")
+            say(f"OK   restored {file} from backup")
         else:
-            print(f"SKIP {file}: unreadable and no backup in {qdir}")
+            say(f"SKIP {file}: unreadable and no backup in {qdir}")
 
 
 def show_in(it, mode):

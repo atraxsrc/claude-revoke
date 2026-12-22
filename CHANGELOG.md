@@ -2,14 +2,14 @@
 
 ## Unreleased
 
-- More allow rules are flagged as risky: wildcards on interpreters and runners (`Bash(python3:*)`, `Bash(bash -c:*)`, `Bash(npm run:*)`, `Bash(docker run:*)`, `Bash(git:*)`), anything with a wildcard after `sudo`, `rm`, `curl`, `ssh` and similar, and `mcp__server__*`. Narrow rules such as `Bash(git status:*)` stay OK. Expect more risky items than before; the README explains what counts and why.
+- More allow rules are flagged as risky: wildcards on interpreters and runners (`Bash(python3:*)`, `Bash(bash -c:*)`, `Bash(npm run:*)`, `Bash(docker run:*)`, `Bash(git:*)`), anything with a wildcard after `sudo`, `rm`, `curl`, `ssh` and similar, and `mcp__server__*`. Wrappers and runners are judged by what they start (`Bash(env X=1 python3:*)`, `Bash(uv run python:*)`), and a rule that leaves doubt is flagged. Narrow rules such as `Bash(git status:*)` stay OK. Expect more risky items than before; the README explains what counts and why.
 - New: prompt history (`history.jsonl`), file copies (`file-history`) and pastes (`paste-cache`) are listed next to the transcripts, scanned for secrets, and can be quarantined.
 - New: project `.mcp.json` files are listed, and are risky when a server in them is approved or a secret is inside. `~/.claude/settings.local.json` is listed too.
 - New: auto mode exceptions, sandbox exceptions, `enableAllProjectMcpServers`, plugins and commands Claude Code runs by itself (`apiKeyHelper`, `statusLine` and others) are shown and can be removed one by one.
 - Secret scan: finds GitHub fine-grained, GitLab, npm and Google tokens and temporary AWS keys, also reads saved tool output, counts a value once even when two patterns match it, and ignores Cloudflare's public web analytics ID.
 - `--restore` merges prompt history and folders that Claude Code has recreated since the run. Before, it skipped them.
 - A `~/.claude.json` that is not valid JSON is now shown as a problem instead of as zero trusted projects.
-- Names and commands taken from project files can no longer send escape codes to your terminal.
+- Names, commands and paths taken from project files can no longer send escape codes to your terminal, and one malformed file in a cloned repo can no longer stop the whole scan.
 - CI runs the tests on Python 3.8 and the newest Python.
 
 ## 0.4.1 - 2026-12-22

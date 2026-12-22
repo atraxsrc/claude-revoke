@@ -477,14 +477,30 @@ class TestBroadRules(unittest.TestCase):
         # root, deleting, network
         "Bash(sudo:*)", "Bash(sudo apt install:*)", "Bash(rm -rf:*)", "Bash(rm:*)", "Bash(curl:*)",
         "Bash(curl -X POST:*)", "Bash(ssh:*)",
+        "Bash(rm build/*)", "Bash(curl https://api.example.com/*)", "Bash(ssh myhost:*)",   # * also matches more arguments
+        # an option's value is not the script, subcommand or program
+        "Bash(python3 -W ignore:*)", "Bash(python3 -m pdb:*)", "Bash(python3 -m:*)", "Bash(python3 - *)",
+        "Bash(bash -h -c:*)", "Bash(bash -lc *)", "Bash(git -C /repo:*)", "Bash(git -c a.b=c:*)", "Bash(git*)",
+        "Bash(npm --prefix x run:*)", "Bash(docker compose -f a.yml:*)", "Bash(docker --context x:*)",
+        "Bash(python3 scripts/*)", "Bash(npm r*)", "Bash(docker compose e*)", "Bash(bun run:*)", "Bash(deno eval:*)",
+        # wrappers and runners are judged by what they start
+        "Bash(env FOO=1 python3:*)", "Bash(env -u A bash:*)", "Bash(timeout -s KILL 60 bash:*)", "Bash(time*)",
+        "Bash(nice -n 5:*)", "Bash(xargs -n 1 sh:*)", "Bash(xargs rm:*)", "Bash(uv run python:*)", "Bash(npx tsx:*)",
+        "Bash(npx -p pkg:*)", "Bash(npx -y:*)", "Bash(docker exec web:*)", "Bash(docker exec -it web bash:*)",
+        "Bash(docker run ubuntu:*)", "Bash(mise exec node@20 -- node:*)", "Bash(direnv exec .:*)", "Bash(poetry run:*)",
         # whole MCP server, whole disk, any site
         "mcp__github", "mcp__github__*", "Read(//**)", "WebFetch(domain:*)",
     ]
     NARROW = [
         "Bash(ls:*)", "Bash(ls*)", "Bash(git status:*)", "Bash(git log *)", "Bash(npm test)", "Bash(npm run build:*)",
         "Bash(npm install:*)", "Bash(python3 scripts/check.py:*)", "Bash(python3 -m pytest:*)",
-        "Bash(python3 --version:*)", "Bash(sudo apt update)", "Bash(rm -rf node_modules)", "Bash(rm build/*)",
-        "Bash(curl https://api.example.com/*)", "Bash(docker ps:*)", "Bash(command -v:*)", "Bash(find:*)",
+        "Bash(python3 --version:*)", "Bash(sudo apt update)", "Bash(rm -rf node_modules)",
+        "Bash(curl https://api.example.com/health)", "Bash(docker ps:*)", "Bash(docker compose -f a.yml up:*)",
+        "Bash(git -C /repo status:*)", "Bash(git log*)", "Bash(env CI=1 npm test:*)", "Bash(timeout -s KILL 60 ls:*)",
+        "Bash(timeout 60 npm test:*)", "Bash(xargs -n 1 grep:*)", "Bash(uv run pytest:*)", "Bash(npx prettier:*)",
+        "Bash(npx -y eslint:*)", "Bash(docker exec -it web pytest:*)", "Bash(docker run --rm img ls:*)",
+        "Bash(python3 -u scripts/check.py:*)", "Bash(bash scripts/build.sh:*)", "Bash(npm run test*)",
+        "Bash(uv sync:*)", "Bash(bun run build:*)", "Bash(node --version:*)", "Bash(poetry run pytest:*)", "Bash(command -v:*)", "Bash(find:*)",
         "Bash(grep:*)", "Bash(cargo build:*)", "mcp__github__get_issue", "mcp__github__get_*",
         "Read(~/code/**)", "WebFetch(domain:example.com)", "WebSearch", "Bash()", "Bash(", "",
     ]
@@ -647,6 +663,48 @@ class TestMcpJson(FakeHome):
     def test_control_characters_from_a_cloned_repo_are_not_printed(self):
         self.write("app/.mcp.json", {"mcpServers": {"x\x1b[2J": {"command": "\x1b]0;hi\x07"}}})
         self.assertNotRegex("\n".join(self.mcp_item().detail).replace("\n", ""), r"[\x00-\x1f]")
+
+    def test_hostile_file_does_not_stop_the_audit(self):
+        self.write("good/.mcp.json", {"mcpServers": {"db": {"command": "npx"}}})
+        bad = self.write("bad/.mcp.json", {})
+        for text in ("[" * 200000, '{"mcpServers":' * 100000, "\x00\xff", "9" * 10000):
+            with self.subTest(text=text[:15]):
+                bad.write_text(text)
+                items = {Path(i.key).parent.name: i for i in cr.scan_settings([self.home])}
+                self.assertEqual(sorted(items), ["bad", "good"])
+                self.assertTrue(items["bad"].risky)
+
+    def test_a_file_that_cannot_be_checked_is_reported(self):
+        self.write("a/.mcp.json", {"mcpServers": {"db": {"command": "npx"}}})
+        self.write("b/.claude/settings.json", {})
+        real, cr.mcp_json_item = cr.mcp_json_item, lambda *a: 1 / 0
+        try:
+            items = {Path(i.key).name: i for i in cr.scan_settings([self.home])}
+        finally:
+            cr.mcp_json_item = real
+        self.assertTrue(items[".mcp.json"].risky)
+        self.assertIn("could not be checked", "\n".join(items[".mcp.json"].detail))
+        self.assertIn("settings.json", items)
+
+    def test_report_prints_names_that_are_not_valid_text(self):
+        self.write("app/.claude/settings.json", {"enabledMcpjsonServers": ["a\ud800\u202eb"]})
+        (self.home / "app/.mcp.json").write_text('{"mcpServers":{"a\\ud800\\u202eb":{"command":"x"}}}')
+        env = dict(os.environ, CLAUDE_REVOKE_HOME=str(self.home), PYTHONDONTWRITEBYTECODE="1")
+        r = subprocess.run([sys.executable, str(SCRIPT), "--report"], env=env, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(b"MCP server a??b: x", r.stdout)
+
+    def test_paths_with_escape_codes_are_cleaned_in_all_output(self):
+        p = self.write("ev\x1b]0;x\x07il/.mcp.json", {"mcpServers": {"db": {"command": "npx"}}})
+        log = cr.apply_plan([self.mcp_item()])
+        self.assertFalse(p.exists())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cr.restore(self.latest_quarantine(), dry_run=True)
+            cr.restore(self.latest_quarantine())
+            cr.restore(self.latest_quarantine())
+        self.assertTrue(p.exists())
+        self.assertNotIn("\x1b", "".join(log) + out.getvalue())
 
     def test_round_trip(self):
         self.servers()

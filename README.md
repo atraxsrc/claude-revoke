@@ -132,13 +132,13 @@ export CLAUDE_REVOKE_ACCENT=yellow      # make it permanent (~/.bashrc)
 
 ## What counts as risky
 
-An allow rule is risky when its wildcard leaves Claude free to choose what really runs. Only the text before the first `*` limits a rule:
+An allow rule is risky when its wildcard leaves Claude free to choose what really runs. Only the text before the first `*` limits a rule, and when that text leaves any doubt, the rule is flagged:
 
 | Risky | Fine | Why |
 | --- | --- | --- |
-| `Bash(python3:*)`, `Bash(bash -c:*)`, `Bash(npx:*)`, `Bash(npm run:*)`, `Bash(docker run:*)`, `Bash(git:*)` | `Bash(python3 -m pytest:*)`, `Bash(npm run build:*)`, `Bash(git status:*)` | Can run any code (`git -c` can start any program) |
+| `Bash(python3:*)`, `Bash(bash -c:*)`, `Bash(npx:*)`, `Bash(npm run:*)`, `Bash(docker exec web:*)`, `Bash(git:*)` | `Bash(python3 -m pytest:*)`, `Bash(docker exec web pytest:*)`, `Bash(npm run build:*)`, `Bash(git status:*)` | Can run any code (`git -c` can start any program) |
 | `Bash(sudo:*)`, `Bash(sudo apt install:*)` | `Bash(sudo apt update)` | Any wildcard as root |
-| `Bash(rm:*)`, `Bash(curl:*)`, `Bash(ssh:*)` | `Bash(rm build/*)`, `Bash(curl https://api.example.com/*)` | Deletes anything, or sends anything anywhere |
+| `Bash(rm:*)`, `Bash(rm build/*)`, `Bash(curl:*)`, `Bash(ssh:*)` | `Bash(rm -rf build)`, `Bash(curl https://api.example.com/health)` | Any wildcard: `*` also matches spaces, so more files or addresses can follow |
 | `mcp__github`, `mcp__github__*` | `mcp__github__get_issue` | Every tool of an MCP server |
 
 Also risky: extra directories, hooks, bypass mode, auto mode exceptions (`autoMode.allow`), commands excluded from the sandbox and other settings that loosen it, a `.mcp.json` with an approved server, and anything holding a possible secret. Plugins and helper commands such as `statusLine` in your own global settings are listed as OK, because you normally set those up yourself; in a project's settings file they count as risky.
