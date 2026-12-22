@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-22
 
 - More allow rules are flagged as risky: wildcards on interpreters and runners (`Bash(python3:*)`, `Bash(bash -c:*)`, `Bash(npm run:*)`, `Bash(docker run:*)`, `Bash(git:*)`), anything with a wildcard after `sudo`, `rm`, `curl`, `ssh` and similar, and `mcp__server__*`. Wrappers and runners are judged by what they start (`Bash(env X=1 python3:*)`, `Bash(uv run python:*)`), and a rule that leaves doubt is flagged. Narrow rules such as `Bash(git status:*)` stay OK. Expect more risky items than before; the README explains what counts and why.
 - New: prompt history (`history.jsonl`), file copies (`file-history`) and pastes (`paste-cache`) are listed next to the transcripts, scanned for secrets, and can be quarantined.
