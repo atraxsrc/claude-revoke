@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a `~/.claude/settings.json` or `~/.claude.json` that is not valid JSON (a trailing comma, a comment) is now left untouched. Before, applying a change replaced the whole file, and `--restore` did not bring the original back. The scan now flags an invalid global settings file instead of showing it as empty. If an older version already did this to you, `--restore` now tells you where the original text is.
+- Fix: `--dry-run --restore DIR` now only lists what it would put back. Before, it really restored.
+- Fix: when `settings.json` is a symlink (dotfiles repo), the file it points to is edited and the link is kept. Before, the link was replaced by a regular file and the target kept the revoked rules.
+- Fix: if a config file can't be written, that is reported as `FAIL` and the rest of the run still applies and can be undone.
+
 ## 0.4.0 - 2026-10-10
 
 - New: scheduled audits. `claude-revoke --schedule weekly` (or `daily`, `off`) enables a systemd user timer that runs `claude-revoke --notify`: the usual scan, a one-line summary in the journal, and a desktop notification when anything is stale or risky, once per change. Off by default, never changes anything.

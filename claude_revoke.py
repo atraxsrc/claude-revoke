@@ -136,6 +136,19 @@ def load_json(p):
         return None
 
 
+def load_editable(p):
+    """The JSON object in p, {} when there is nothing to lose (missing or empty file),
+    or None when p has contents we can't parse and so must not rewrite."""
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            data = json.loads(fh.read().strip() or "{}")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 # Claude Code's files are hand-editable, so any key can hold the wrong type.
 def as_dict(v):
     return v if isinstance(v, dict) else {}
@@ -150,6 +163,9 @@ def str_list(v):
 
 
 def write_json_atomic(p, data):
+    # A symlinked file (dotfiles repo) is edited where it really lives; replacing
+    # the link itself would leave the old rules in the target.
+    p = Path(os.path.realpath(p))
     # Keep the original file's permissions (~/.claude.json is usually 0600);
     # files that don't exist yet are created private.
     try:
@@ -434,7 +450,9 @@ def settings_item(f):
 
 def scan_global(cj):
     items = []
-    g = as_dict(load_json(GLOBAL_SETTINGS))
+    g = load_editable(GLOBAL_SETTINGS)
+    invalid = g is None
+    g = as_dict(g)
     perms = as_dict(g.get("permissions"))
     for r in str_list(perms.get("allow")):
         items.append(Item("gallow", r, f"global allow rule: {r}", "BROAD" if is_broad(r) else "",
@@ -460,7 +478,14 @@ def scan_global(cj):
         items.append(Item("gmcp", name, f"MCP server (all projects): {name}", "",
                           [f"In {CLAUDE_JSON}", f"Runs: {cmd} {args}"]))
     missing = [r for r in DENY_RULES if r not in as_list(perms.get("deny"))]
-    if missing:
+    if invalid:
+        items.append(Item("harden", "deny", "HARDEN: not possible until global settings are fixed",
+                          "INVALID JSON",
+                          [f"In {GLOBAL_SETTINGS}",
+                           "This file could not be read as JSON (a trailing comma or a comment?).",
+                           "Its rules, hooks and directories are NOT shown here. Fix it, then scan again.",
+                           "claude-revoke will not change it as it is."], risky=True))
+    elif missing:
         items.append(Item("harden", "deny", "HARDEN: add deny rules for keys and .env files",
                           f"+{len(missing)} rules",
                           ["Adds to global settings (does not remove anything):"] + missing))
@@ -521,8 +546,26 @@ def apply_plan(plan):
             shutil.copy2(p, dest)
             manifest["backups"].append({"original": str(p), "copy": str(dest)})
 
-    def edit(file, path, **undo):
-        manifest["edits"].append({"file": str(file), "path": path, **undo})
+    def edit_json(file, change):
+        """Back up file, let change(data, edit, say) modify its contents, and save it.
+        Nothing is recorded or reported as done unless the save worked."""
+        data = load_editable(file)
+        if data is None:
+            log.append(f"FAIL {file}: could not be read as JSON, left as it is. Fix it and run again.")
+            return
+        edits, lines = [], []
+        change(data, lambda path, **undo: edits.append({"file": str(file), "path": path, **undo}),
+               lines.append)
+        try:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            backup(file)
+            write_json_atomic(file, data)
+        except OSError as e:
+            manifest["backups"] = [b for b in manifest["backups"] if b["original"] != str(file)]
+            log.append(f"FAIL {file}: {e}. Left as it is.")
+            return
+        manifest["edits"] += edits
+        log.extend(lines)
 
     def pop_entry(d, key):
         """Remove d[key], returning (found, value); value may legitimately be None."""
@@ -530,27 +573,16 @@ def apply_plan(plan):
             return True, d.pop(key)
         return False, None
 
-    # ~/.claude.json : trusted projects + user-wide MCP servers
-    if by.get("trust") or by.get("gmcp"):
-        backup(CLAUDE_JSON)
-        data = as_dict(load_json(CLAUDE_JSON))
-        for it in by.get("trust", []):
-            ok, old = pop_entry(data.get("projects"), it.key)
-            if ok:
-                edit(CLAUDE_JSON, ["projects", it.key], set=old)
-            log.append(("OK  " if ok else "SKIP") + " forgot project " + it.key)
-        for it in by.get("gmcp", []):
-            ok, old = pop_entry(data.get("mcpServers"), it.key)
-            if ok:
-                edit(CLAUDE_JSON, ["mcpServers", it.key], set=old)
-            log.append(("OK  " if ok else "SKIP") + " removed MCP server " + it.key)
-        write_json_atomic(CLAUDE_JSON, data)
+    def change_claude_json(data, edit, say):
+        for kind, section, what in (("trust", "projects", "forgot project"),
+                                    ("gmcp", "mcpServers", "removed MCP server")):
+            for it in by.get(kind, []):
+                ok, old = pop_entry(data.get(section), it.key)
+                if ok:
+                    edit([section, it.key], set=old)
+                say(("OK  " if ok else "SKIP") + f" {what} {it.key}")
 
-    # ~/.claude/settings.json
-    gkinds = ("gallow", "gdir", "ghooks", "gmode", "harden")
-    if any(by.get(k) for k in gkinds):
-        backup(GLOBAL_SETTINGS)
-        data = as_dict(load_json(GLOBAL_SETTINGS))
+    def change_global_settings(data, edit, say):
         perms = data.get("permissions")
         if not isinstance(perms, dict):
             perms = data["permissions"] = {}
@@ -560,24 +592,27 @@ def apply_plan(plan):
             for it in by.get(kind, []):
                 if it.key in rules:
                     rules.remove(it.key)
-                    edit(GLOBAL_SETTINGS, ["permissions", field_], append=it.key)
-                    log.append(f"OK   removed {what} {it.key}")
+                    edit(["permissions", field_], append=it.key)
+                    say(f"OK   removed {what} {it.key}")
         if by.get("ghooks") and "hooks" in data:
-            edit(GLOBAL_SETTINGS, ["hooks"], set=data.pop("hooks"))
-            log.append("OK   removed global hooks")
+            edit(["hooks"], set=data.pop("hooks"))
+            say("OK   removed global hooks")
         if by.get("gmode") and perms.get("defaultMode") == "bypassPermissions":
-            edit(GLOBAL_SETTINGS, ["permissions", "defaultMode"], set=perms.pop("defaultMode"))
-            log.append("OK   removed bypassPermissions mode")
+            edit(["permissions", "defaultMode"], set=perms.pop("defaultMode"))
+            say("OK   removed bypassPermissions mode")
         if by.get("harden"):
             deny = perms.get("deny")
             if not isinstance(deny, list):
                 deny = perms["deny"] = []
             added = [r for r in DENY_RULES if r not in deny]
             deny.extend(added)
-            edit(GLOBAL_SETTINGS, ["permissions", "deny"], remove=added)
-            log.append(f"OK   added {len(added)} deny rules")
-        GLOBAL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(GLOBAL_SETTINGS, data)
+            edit(["permissions", "deny"], remove=added)
+            say(f"OK   added {len(added)} deny rules")
+
+    if by.get("trust") or by.get("gmcp"):
+        edit_json(CLAUDE_JSON, change_claude_json)
+    if any(by.get(k) for k in ("gallow", "gdir", "ghooks", "gmode", "harden")):
+        edit_json(GLOBAL_SETTINGS, change_global_settings)
 
     # moves into quarantine
     for kind, sub in (("session", "sessions"), ("settings", "settings")):
@@ -594,6 +629,9 @@ def apply_plan(plan):
 
     write_json_atomic(qdir / "manifest.json", manifest)
     log.append("")
+    if not manifest["moves"] and not manifest["edits"]:
+        log.append("Nothing was changed.")
+        return log
     log.append(f"Everything removed is in {qdir}")
     log.append(f"Undo:  {sys.argv[0]} --restore {qdir}")
     log.append(f"Once you're sure, delete it for good:  rm -rf {qdir}")
@@ -629,8 +667,10 @@ def put_back(data, e):
     return changed
 
 
-def restore(qdir):
+def restore(qdir, dry_run=False):
     qdir = Path(qdir)
+    if dry_run:
+        print("Dry run: nothing will be changed.")
     manifest = load_json(qdir / "manifest.json")
     if not isinstance(manifest, dict):
         sys.exit(f"No manifest.json in {qdir}")
@@ -638,6 +678,9 @@ def restore(qdir):
         src, dest = Path(m["quarantined"]), Path(m["original"])
         if dest.exists():
             print(f"SKIP {dest} already exists")
+            continue
+        if dry_run:
+            print(f"Would restore {dest}")
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest))
@@ -654,10 +697,20 @@ def restore(qdir):
             data = load_json(file)
             if isinstance(data, dict):
                 n = sum(put_back(data, e) for e in edits.get(file, []))
-                write_json_atomic(Path(file), data)
-                print(f"OK   put {n} entr{'y' if n == 1 else 'ies'} back into {file}")
+                what = f"put {n} entr{'y' if n == 1 else 'ies'} back into {file}"
+                if dry_run:
+                    print("Would " + what)
+                else:
+                    write_json_atomic(Path(file), data)
+                    print("OK   " + what)
+                # Up to 0.4.0 a file that was not valid JSON got replaced instead of refused.
+                if file in backups and load_editable(backups[file]) is None:
+                    print(f"NOTE {file} was not valid JSON before that run. "
+                          f"Its original text is in {backups[file]}")
                 continue
-        if file in backups:
+        if file in backups and dry_run:
+            print(f"Would restore {file} from backup")
+        elif file in backups:
             shutil.copy2(backups[file], file)
             print(f"OK   restored {file} from backup")
         else:
@@ -1070,7 +1123,7 @@ def main():
     ap.add_argument("--report", action="store_true", help="print the audit and exit")
     ap.add_argument("--only", choices=["all", "stale", "risky"], default="all",
                     help="with --report: list only stale or risky items")
-    ap.add_argument("--dry-run", action="store_true", help="never change anything")
+    ap.add_argument("--dry-run", action="store_true", help="never change anything (also works with --restore)")
     ap.add_argument("--restore", metavar="DIR", help="undo a run from its quarantine folder")
     ap.add_argument("--roots", nargs="+", default=[str(HOME)],
                     help="where to look for project .claude/ folders (default: your home)")
@@ -1124,7 +1177,7 @@ def run(args, ap):
                   "To change that: systemctl --user edit claude-revoke-audit.service", file=sys.stderr)
         sys.exit(schedule(args.schedule, args.dry_run))
     if args.restore:
-        restore(args.restore)
+        restore(args.restore, args.dry_run)
         return
     print("Scanning Claude Code footprint (this can take a minute on a big home folder)...", file=sys.stderr)
     cats = scan_all(args.roots, not args.no_secret_scan)

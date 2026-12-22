@@ -336,6 +336,135 @@ class TestOddJson(FakeHome):
         self.assertTrue(any(line.startswith("SKIP") for line in log), log)
 
 
+class TestInvalidJson(FakeHome):
+    """A config file that does not parse must be left alone, never rewritten from scratch."""
+    BROKEN = '{"model": "opus", "permissions": {"deny": ["Read(/secret)"],}}'   # trailing comma
+
+    def write_raw(self, rel, text):
+        p = self.home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def harden(self):
+        return [i for i in cr.scan_global({}) if i.kind == "harden"]
+
+    def test_harden_leaves_invalid_settings_alone(self):
+        p = self.write_raw(".claude/settings.json", self.BROKEN)
+        log = cr.apply_plan(self.harden())
+        self.assertEqual(p.read_text(), self.BROKEN)
+        self.assertTrue(any(l.startswith("FAIL") and str(p) in l for l in log), log)
+        self.assertFalse(any(l.startswith("OK") for l in log), log)
+        self.restore_latest()
+        self.assertEqual(p.read_text(), self.BROKEN)
+
+    def test_scan_flags_invalid_settings(self):
+        self.write_raw(".claude/settings.json", self.BROKEN)
+        it, = self.harden()
+        self.assertTrue(it.risky)
+        self.assertIn("INVALID JSON", it.badge)
+
+    def test_claude_json_broken_after_the_scan_is_left_alone(self):
+        p = self.write_raw(".claude.json", '{"projects": {"/gone/a"')
+        gone = self.write("app/.claude/settings.json", {})
+        log = cr.apply_plan([cr.Item("trust", "/gone/a", "/gone/a"), cr.settings_item(gone)])
+        self.assertEqual(p.read_text(), '{"projects": {"/gone/a"')
+        self.assertTrue(any(l.startswith("FAIL") for l in log), log)
+        self.assertFalse(gone.exists(), "the rest of the plan should still be applied")
+
+    def test_harden_still_works_on_missing_or_empty_settings(self):
+        for text in (None, "", "\n"):
+            with self.subTest(text=text):
+                if text is not None:
+                    self.write_raw(".claude/settings.json", text)
+                it, = self.harden()
+                self.assertFalse(it.risky)
+                cr.apply_plan([it])
+                self.assertEqual(cr.load_json(cr.GLOBAL_SETTINGS)["permissions"]["deny"], cr.DENY_RULES)
+
+    def test_restore_points_to_original_wiped_by_an_older_version(self):
+        # up to 0.4.0, harden replaced an invalid file; only the backup has the original
+        self.write(".claude/settings.json", {"permissions": {"deny": ["Read(x)"]}})
+        q = self.home / ".claude-revoke-quarantine" / "old"
+        copy = self.write_raw(".claude-revoke-quarantine/old/backup/settings.json", self.BROKEN)
+        cr.write_json_atomic(q / "manifest.json", {
+            "moves": [], "backups": [{"original": str(cr.GLOBAL_SETTINGS), "copy": str(copy)}],
+            "edits": [{"file": str(cr.GLOBAL_SETTINGS), "path": ["permissions", "deny"], "remove": ["Read(x)"]}]})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cr.restore(q)
+        self.assertIn("NOTE", out.getvalue())
+        self.assertIn(str(copy), out.getvalue())
+
+
+class TestSymlinkedConfig(FakeHome):
+    """Dotfiles setups symlink settings.json: edit the target, keep the link."""
+
+    def link_settings(self, data):
+        target = self.write("dotfiles/claude/settings.json", data, perms=0o600)
+        cr.GLOBAL_SETTINGS.symlink_to(os.path.relpath(target, cr.GLOBAL_SETTINGS.parent))
+        return target
+
+    def allow_rules(self):
+        return [i for i in cr.scan_global({}) if i.kind == "gallow"]
+
+    def test_apply_and_restore_edit_the_target(self):
+        data = {"permissions": {"allow": ["Bash(*)"]}}
+        target = self.link_settings(data)
+        cr.apply_plan(self.allow_rules())
+        self.assertTrue(cr.GLOBAL_SETTINGS.is_symlink())
+        self.assertEqual(json.loads(target.read_text())["permissions"]["allow"], [])
+        self.assertEqual(mode(target), 0o600)
+        self.restore_latest()
+        self.assertTrue(cr.GLOBAL_SETTINGS.is_symlink())
+        self.assertEqual(json.loads(target.read_text()), data)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write to read-only folders")
+    def test_read_only_target_fails_cleanly_and_keeps_the_rest_undoable(self):
+        target = self.link_settings({"permissions": {"allow": ["Bash(*)"]}})
+        before = target.read_text()
+        cj = {"projects": {"/gone/a": {"allowedTools": ["Edit"]}}}
+        self.write(".claude.json", cj, perms=0o600)
+        os.chmod(target.parent, 0o500)
+        try:
+            log = cr.apply_plan(cr.scan_trust(cj["projects"], set()) + self.allow_rules())
+        finally:
+            os.chmod(target.parent, 0o700)
+        self.assertTrue(any(l.startswith("FAIL") for l in log), log)
+        self.assertFalse(any("removed allow rule" in l for l in log), log)
+        self.assertEqual(target.read_text(), before)
+        self.assertEqual(cr.load_json(cr.CLAUDE_JSON)["projects"], {})
+        self.restore_latest()
+        self.assertEqual(cr.load_json(cr.CLAUDE_JSON), cj)
+
+
+class TestRestoreDryRun(FakeHome):
+    def snapshot(self):
+        return {p.relative_to(self.home).as_posix(): p.read_bytes()
+                for p in self.home.rglob("*") if p.is_file()}
+
+    def test_dry_run_restore_changes_nothing(self):
+        cj = {"projects": {"/gone/a": {"allowedTools": ["Edit"]}}}
+        self.write(".claude.json", cj, perms=0o600)
+        moved = self.write("app/.claude/settings.json", {})
+        self.write(".claude/settings.json", {"permissions": {"allow": ["Bash(*)"]}})
+        cr.apply_plan(cr.scan_trust(cj["projects"], set()) + [cr.settings_item(moved)]
+                      + [i for i in cr.scan_global({}) if i.kind == "gallow"])
+        cr.GLOBAL_SETTINGS.unlink()     # this one would come back from the full backup
+        before = self.snapshot()
+        env = dict(os.environ, CLAUDE_REVOKE_HOME=str(self.home), PYTHONDONTWRITEBYTECODE="1")
+        cmd = [sys.executable, str(SCRIPT), "--restore", str(self.latest_quarantine())]
+        r = subprocess.run(cmd + ["--dry-run"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.snapshot(), before)
+        for p in (moved, cr.CLAUDE_JSON, cr.GLOBAL_SETTINGS):
+            self.assertIn(str(p), r.stdout)
+        self.assertNotIn("OK ", r.stdout)
+        subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60, check=True)
+        self.assertEqual(cr.load_json(cr.CLAUDE_JSON), cj)
+        self.assertTrue(moved.exists())
+
+
 class TestPauseFlag(FakeHome):
     """--pause keeps a launcher-opened terminal window open until Enter is pressed."""
 
