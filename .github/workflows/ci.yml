@@ -13,11 +13,15 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.8", "3.x"]     # the oldest version the README promises, and the newest
+        include:
+          - python: "3.8"          # the oldest version the README promises
+            os: ubuntu-24.04       # GitHub has no Python 3.8 for newer Ubuntu runners
+          - python: "3.x"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
