@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-12-22
 
 - Fix: a `~/.claude/settings.json` or `~/.claude.json` that is not valid JSON (a trailing comma, a comment) is now left untouched. Before, applying a change replaced the whole file, and `--restore` did not bring the original back. The scan now flags an invalid global settings file instead of showing it as empty. If an older version already did this to you, `--restore` now tells you where the original text is.
 - Fix: `--dry-run --restore DIR` now only lists what it would put back. Before, it really restored.
