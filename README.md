@@ -22,9 +22,9 @@ Every time you run Claude Code in a folder and click **"Always allow"**, it reme
 
 ## Features
 
-- **Full inventory**: trusted folders, "always allow" rules, extra directories, session transcripts, per-project settings files, hooks and MCP servers.
-- **Grouped checkboxes**: STALE (folder deleted), RISKY (broad rules such as `Bash(*)`, bypass mode, hooks, leaked secrets) and OK. Tick a whole group or one folder at a time.
-- **Secret scan**: finds AWS keys, private keys, GitHub/Slack/API tokens and `KEY=value` lines inside saved transcripts, and shows the file, line and a redacted preview of each, so you know what to rotate. Identifiers and placeholders like `your_password_here` are filtered out.
+- **Full inventory**: trusted folders, "always allow" rules, extra directories, session transcripts, prompt history, per-project settings and `.mcp.json` files, hooks, plugins, sandbox exceptions and MCP servers.
+- **Grouped checkboxes**: STALE (folder deleted), RISKY ([broad rules](#what-counts-as-risky) such as `Bash(*)` or `Bash(sudo:*)`, bypass mode, hooks, leaked secrets) and OK. Tick a whole group or one folder at a time.
+- **Secret scan**: finds AWS keys, private keys, GitHub/GitLab/npm/Google/Slack/API tokens and `KEY=value` lines inside saved transcripts, prompt history, file copies and `.mcp.json` files, and shows the file, line and a redacted preview of each, so you know what to rotate. Identifiers and placeholders like `your_password_here` are filtered out.
 - **Hardening**: one tick adds deny rules for `~/.ssh`, `~/.aws`, `.env`, `*.pem` and similar.
 - **Safe by design**: dry-run mode, a review screen, typed `YES` confirmation, JSON backups, quarantine instead of delete, and `--restore`.
 - **Theme-aware**: draws only with your terminal's own palette, so it matches your rice.
@@ -130,6 +130,21 @@ export CLAUDE_REVOKE_ACCENT=yellow      # make it permanent (~/.bashrc)
 
 `NO_COLOR=1` gives a monochrome UI.
 
+## What counts as risky
+
+An allow rule is risky when its wildcard leaves Claude free to choose what really runs. Only the text before the first `*` limits a rule:
+
+| Risky | Fine | Why |
+| --- | --- | --- |
+| `Bash(python3:*)`, `Bash(bash -c:*)`, `Bash(npx:*)`, `Bash(npm run:*)`, `Bash(docker run:*)`, `Bash(git:*)` | `Bash(python3 -m pytest:*)`, `Bash(npm run build:*)`, `Bash(git status:*)` | Can run any code (`git -c` can start any program) |
+| `Bash(sudo:*)`, `Bash(sudo apt install:*)` | `Bash(sudo apt update)` | Any wildcard as root |
+| `Bash(rm:*)`, `Bash(curl:*)`, `Bash(ssh:*)` | `Bash(rm build/*)`, `Bash(curl https://api.example.com/*)` | Deletes anything, or sends anything anywhere |
+| `mcp__github`, `mcp__github__*` | `mcp__github__get_issue` | Every tool of an MCP server |
+
+Also risky: extra directories, hooks, bypass mode, auto mode exceptions (`autoMode.allow`), commands excluded from the sandbox and other settings that loosen it, a `.mcp.json` with an approved server, and anything holding a possible secret. Plugins and helper commands such as `statusLine` in your own global settings are listed as OK, because you normally set those up yourself; in a project's settings file they count as risky.
+
+Risky means "look at this", not "this is wrong". Keep what you need.
+
 ## What it reads and changes
 
 | Location | What it is | Action |
@@ -137,10 +152,13 @@ export CLAUDE_REVOKE_ACCENT=yellow      # make it permanent (~/.bashrc)
 | `~/.claude.json` → `projects` | Trusted folders and their allow rules | Entry removed (file backed up) |
 | `~/.claude.json` → `mcpServers` | MCP servers for every project | Entry removed (file backed up) |
 | `~/.claude/projects/*` | Session transcripts | Moved to quarantine |
+| `~/.claude/history.jsonl` | Every prompt you typed | Moved to quarantine |
+| `~/.claude/file-history`, `~/.claude/paste-cache` | Copies of changed files, long pastes | Moved to quarantine |
 | `<project>/.claude/settings*.json` | Per-project rules and hooks | Moved to quarantine |
-| `~/.claude/settings.json` | Global rules, extra dirs, hooks, bypass mode | Entry removed (file backed up) |
+| `<project>/.mcp.json` | MCP servers the project offers | Moved to quarantine |
+| `~/.claude/settings.json` | Global rules, extra dirs, hooks, bypass mode, plugins, helper commands, sandbox exceptions | Entry removed (file backed up) |
 
-Everything removed lands in `~/.claude-revoke-quarantine/<timestamp>/` together with a `manifest.json`. Check that nothing broke, then delete that folder for good. `--restore` puts back only what that run removed, so anything Claude Code has written to its files since is kept.
+Everything removed lands in `~/.claude-revoke-quarantine/<timestamp>/` together with a `manifest.json`. Check that nothing broke, then delete that folder for good. `--restore` puts back only what that run removed, so anything Claude Code has written to its files since is kept. Prompt history and folders it has recreated are merged, never overwritten.
 
 > [!IMPORTANT]
 > Close all Claude Code sessions before applying. A running session can write `~/.claude.json` again and undo your changes. claude-revoke warns you if it detects one.

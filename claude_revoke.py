@@ -77,11 +77,45 @@ DENY_RULES = [
     "Read(**/*.key)", "Read(**/id_rsa*)", "Read(**/id_ed25519*)",
 ]
 
+# Commands that make an allow rule risky when a wildcard lets Claude pick the
+# arguments. The first group follows what Claude Code itself drops in auto mode as
+# "arbitrary code execution" (interpreters, runners, package-manager run commands);
+# git is there because `git -c` can run any program.
+RISKY_COMMANDS = [e.split() for e in (
+    "bash", "sh", "zsh", "dash", "fish", "ksh", "eval", "exec", "source", "env", "xargs",
+    "python", "node", "deno", "bun", "perl", "ruby", "php", "lua", "osascript", "pwsh",
+    "npx", "bunx", "uvx", "npm run", "npm exec", "npm x", "pnpm run", "pnpm exec", "pnpm dlx",
+    "yarn run", "yarn exec", "yarn dlx", "uv run", "uv tool run", "pipx run",
+    "docker run", "docker exec", "docker compose run", "docker compose exec", "podman run", "podman exec",
+    "devbox run", "direnv exec", "mise exec", "git",
+    # deletes or overwrites anything
+    "rm", "shred", "dd",
+    # sends or fetches anything
+    "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat", "telnet",
+)]
+ROOT_COMMANDS = ("sudo", "doas", "su", "pkexec")     # risky with any wildcard at all
+# Claude Code strips these before matching, so the rule is about what follows them.
+WRAPPERS = {"timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "noglob"}
+INFO_FLAGS = {"--version", "-V", "--help", "-h"}
+
+
+def _token(prefix, rest):
+    """Pattern for a token that starts with prefix, but not in the middle of a longer word
+    (base64 images in transcripts are full of lookalikes). Right after an escaped newline or
+    tab is fine. The check follows the prefix because a pattern that opens with fixed text
+    is several times faster to search for."""
+    return prefix + rf"(?:(?<![A-Za-z0-9+/_\-]{prefix})|(?<=\\[nrt]{prefix}))" + rest
+
+
 # Group "v" is the secret value itself (what gets redacted and entropy-checked).
+# "secret assignment" goes last: a value already found by its format is not counted again.
 SECRET_RX = {
-    "AWS key": re.compile(r"(?P<v>AKIA[0-9A-Z]{16})"),
+    "AWS key": re.compile(r"(?P<v>AKIA[0-9A-Z]{16}|" + _token("ASIA", r"[0-9A-Z]{16}(?![A-Za-z0-9])") + ")"),
     "private key": re.compile(r"(?P<v>-----BEGIN [A-Z ]*PRIVATE KEY-----)"),
-    "GitHub token": re.compile(r"(?P<v>gh[pousr]_[A-Za-z0-9]{36,})"),
+    "GitHub token": re.compile(r"(?P<v>gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})"),
+    "GitLab token": re.compile("(?P<v>" + _token("glpat-", r"[A-Za-z0-9_\-]{20,}") + ")"),
+    "npm token": re.compile("(?P<v>" + _token("npm_", r"[A-Za-z0-9]{36}(?![A-Za-z0-9])") + ")"),
+    "Google API key": re.compile("(?P<v>" + _token("AIza", r"[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])") + ")"),
     "API key (sk-)": re.compile(r"(?P<v>sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,})"),
     "Slack token": re.compile(r"(?P<v>xox[baprs]-[A-Za-z0-9-]{10,})"),
     "secret assignment": re.compile(
@@ -95,7 +129,7 @@ PLACEHOLDER_WORDS = ("example", "placeholder", "your_", "your-", "xxxx", "change
 # --------------------------------------------------------------------------- model
 @dataclass
 class Item:
-    kind: str          # trust | session | settings | gallow | gdir | ghooks | gmode | gmcp | harden
+    kind: str          # trust | session | store | settings | gallow | gdir | ghooks | gmode | gkey | gmcp | harden | broken
     key: str           # what the action acts on (path, rule, server name)
     title: str
     badge: str = ""
@@ -106,8 +140,12 @@ class Item:
     size: int = 0
     name: str = ""     # short display name (folder name)
     where: str = ""    # parent location, shown dimmer
+    path: list = field(default_factory=list)   # gkey: where the entry sits in settings.json
 
     def __post_init__(self):
+        # Names and commands can come from a cloned repo: no terminal escapes.
+        self.title = printable(self.title)
+        self.detail = [printable(d) for d in self.detail]
         if not self.name:
             self.name, self.where = split_name(self.title)
 
@@ -122,12 +160,16 @@ class Category:
 @dataclass
 class Secret:
     kind: str
-    file: str          # transcript file, relative to the project's transcripts folder
+    file: str          # transcript file, relative to the scanned folder
     line: int
     redacted: str      # e.g. "password=p4ss...(19 chars)"
 
 
 # --------------------------------------------------------------------------- helpers
+def printable(s):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", s)
+
+
 def load_json(p):
     try:
         with open(p, "r", encoding="utf-8") as fh:
@@ -163,6 +205,10 @@ def str_list(v):
 
 
 def write_json_atomic(p, data):
+    write_atomic(p, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
+def write_atomic(p, content):
     # A symlinked file (dotfiles repo) is edited where it really lives; replacing
     # the link itself would leave the old rules in the target.
     p = Path(os.path.realpath(p))
@@ -174,9 +220,8 @@ def write_json_atomic(p, data):
         mode = 0o600
     tmp = Path(str(p) + ".claude-revoke.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-        fh.write("\n")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(content)
     os.chmod(tmp, mode)
     os.replace(tmp, p)
 
@@ -221,13 +266,94 @@ def fmt_date(ts):
 
 def is_broad(rule):
     r = rule.replace(" ", "")
-    if r in ("Bash", "Bash(*)", "Bash(:*)", "Edit", "Write", "Read", "WebFetch", "MultiEdit"):
+    if r in ("Bash", "Bash(*)", "Bash(:*)", "PowerShell", "Monitor", "Edit", "Write", "Read", "MultiEdit",
+             "NotebookEdit", "WebFetch", "WebFetch(domain:*)"):
         return True
-    if r.endswith("(*)") or r.endswith("(**)") or "(/**)" in r or "(~/**)" in r:
+    if r.endswith("(*)") or r.endswith("(**)") or "(/**)" in r or "(//**)" in r or "(~/**)" in r:
         return True
-    if r.startswith("mcp__") and r.count("__") == 1:   # whole MCP server allowed
+    if re.match(r"^mcp__.+?(__\*)?$", r) and r.count("__") == (2 if r.endswith("__*") else 1):
+        return True                                    # whole MCP server allowed
+    m = re.match(r"^Bash\((.*)\)$", rule.strip(), re.S)
+    return bool(m) and is_broad_command(m.group(1))
+
+
+def is_broad_command(pattern):
+    """True when a Bash rule's wildcard leaves Claude free to choose what really runs.
+    Only the text before the first * limits a rule, so that is what gets judged."""
+    if "*" not in pattern:
+        return False
+    literal = pattern.split("*", 1)[0]
+    if pattern.endswith(":*") and pattern.count("*") == 1:      # "cmd:*" means "cmd *"
+        literal = literal[:-1] + " "
+    partial = literal != "" and not literal[-1].isspace()       # "py*" also matches python
+    words = literal.split()
+    if words[:2] == ["command", "-v"]:                          # only looks a command up
+        return False
+    wrapped = False
+    while words and (re.match(r"^\w+=", words[0]) or words[0] in WRAPPERS
+                     or (wrapped and re.match(r"^(-\S+|\d+\w?)$", words[0]))):
+        wrapped = wrapped or words[0] in WRAPPERS
+        words.pop(0)
+    if not words:
         return True
+    if partial and len(words) == 1 and "/" in words[0]:         # any program in a folder
+        return True
+    words[0] = re.sub(r"(?<=[a-z])[\d.]+$", "", os.path.basename(words[0]))   # .venv/bin/python3.12
+    if words[0] in ROOT_COMMANDS:
+        return True
+    for cmd in RISKY_COMMANDS + [[c] for c in ROOT_COMMANDS]:
+        if partial and " ".join(cmd).startswith(" ".join(words)):
+            return True
+        if words == cmd[:len(words)]:
+            return True
+        rest = words[len(cmd):]
+        if (words[:len(cmd)] == cmd and not INFO_FLAGS.intersection(rest)
+                and all(w.startswith("-") or w.isupper() for w in rest)):   # isupper: curl -X POST
+            return True
     return False
+
+
+# Settings that name a command Claude Code runs by itself.
+COMMAND_KEYS = ("apiKeyHelper", "statusLine", "fileSuggestion", "processWrapper", "awsAuthRefresh",
+                "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper", "customHeadersHelper")
+# Claude Code reads these only from user or managed settings, never from a project.
+USER_ONLY_KEYS = ("autoMode", "processWrapper")
+
+
+def special_settings(data):
+    """Yield (path, title, detail lines, loosens) for settings besides the permission rules that
+    loosen a protection or run code. loosens is False for things you normally set up yourself."""
+    allow = [r for r in str_list(as_dict(data.get("autoMode")).get("allow")) if r != "$defaults"]
+    if allow:
+        yield (["autoMode", "allow"], f"auto mode exceptions: {len(allow)}",
+               ["Auto mode lets these through even where its own rules would block:"] + allow, True)
+    sandbox = as_dict(data.get("sandbox"))
+    excluded = str_list(sandbox.get("excludedCommands"))
+    if excluded:
+        yield (["sandbox", "excludedCommands"], "commands that run outside the sandbox: " + ", ".join(excluded),
+               ["The sandbox limits do not apply to these commands."], True)
+    for path, why in ((["filesystem", "disabled"], "Sandboxed commands can read and write all your files."),
+                      (["network", "allowAllUnixSockets"],
+                       "Sandboxed commands can reach every local socket, including Docker's."),
+                      (["enableWeakerNestedSandbox"], "Weaker isolation, meant for use inside a container only."),
+                      (["credentials", "allowPlaintextInject"], "Credentials can be sent over plain HTTP.")):
+        node = sandbox
+        for k in path[:-1]:
+            node = as_dict(node.get(k))
+        if node.get(path[-1]) is True:
+            yield ["sandbox"] + path, "sandbox loosened: " + ".".join(path), [why], True
+    if data.get("enableAllProjectMcpServers") is True:
+        yield (["enableAllProjectMcpServers"], "auto-enables all project MCP servers",
+               ["Servers in any trusted project's .mcp.json start without asking."], True)
+    for name, on in as_dict(data.get("enabledPlugins")).items():
+        if on is True:
+            yield (["enabledPlugins", name], f"plugin: {name}",
+                   ["Plugins can add hooks, MCP servers and commands. Removing the entry turns it off."], False)
+    for key in COMMAND_KEYS:
+        v = data.get(key)
+        cmd = v.get("command") if isinstance(v, dict) else v
+        if cmd and isinstance(cmd, str):
+            yield [key], f"command run automatically ({key}): {cmd}", ["Claude Code runs this by itself."], False
 
 
 def analyze_settings(data):
@@ -251,8 +377,10 @@ def analyze_settings(data):
     mcp = data.get("mcpServers")
     if mcp:
         risks.append("defines MCP servers: " + (", ".join(mcp.keys()) if isinstance(mcp, dict) else "?"))
-    if data.get("enableAllProjectMcpServers"):
-        risks.append("auto-enables all project MCP servers")
+    # In a project everything counts as a risk, also the parts that are normal in your own settings.
+    risks += [title for path, title, _, _ in special_settings(data)
+              if path[0] not in USER_ONLY_KEYS and path[1:] not in (["filesystem", "disabled"],
+                                                                    ["credentials", "allowPlaintextInject"])]
     return risks, len(allow)
 
 
@@ -286,20 +414,26 @@ def redact(kind, m):
 
 
 def scan_secrets(d, max_bytes=300 * 1024 * 1024, max_hits=500):
-    """One Secret per distinct credential-looking value in d's transcripts, with where it was first seen."""
+    """One Secret per distinct credential-looking value in d (a folder or one file), with where it was first seen."""
     hits, seen, read = [], set(), 0
-    for f in sorted(d.rglob("*.jsonl")):
+    for f in [d] if d.is_file() else sorted(d.rglob("*")):
+        name = f.name if f == d else f.relative_to(d).as_posix()
         try:
+            if not f.is_file():
+                continue
             with open(f, "r", encoding="utf-8", errors="ignore") as fh:
                 for n, line in enumerate(fh, 1):
                     read += len(line)
                     for kind, rx in SECRET_RX.items():
                         for m in rx.finditer(line):
                             v = m.group("v")
-                            if (kind, v) in seen or not plausible_secret(kind, v):
+                            # Cloudflare's web analytics tag holds a site ID that every visitor gets.
+                            if re.search(r"data-cf-beacon=[^<>}]*$", line[max(0, m.start() - 200):m.start()]):
+                                seen.add(v)
+                            if v in seen or not plausible_secret(kind, v):
                                 continue
-                            seen.add((kind, v))
-                            hits.append(Secret(kind, f.relative_to(d).as_posix(), n, redact(kind, m)))
+                            seen.add(v)
+                            hits.append(Secret(kind, name, n, redact(kind, m)))
                             if len(hits) >= max_hits:
                                 return hits
                     if read > max_bytes:
@@ -358,7 +492,60 @@ def scan_trust(projects, session_names):
     return items
 
 
+def footprint(p):
+    """(number of files, total bytes, newest mtime) of a file or folder."""
+    files, size, mtime = 0, 0, 0
+    for f in [p] if p.is_file() else p.rglob("*"):
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        if f.is_file():
+            files += 1
+            size += st.st_size
+            mtime = max(mtime, st.st_mtime)
+    return files, size, mtime
+
+
+def secret_lines(hits):
+    kinds = {}
+    for h in hits:
+        kinds[h.kind] = kinds.get(h.kind, 0) + 1
+    lines = ["Possible secrets: " + ", ".join(f"{k} x{v}" for k, v in kinds.items()) + "  -> rotate them, then remove"]
+    lines += [f"  {h.kind}  {h.file}:{h.line}  {h.redacted}" for h in hits[:3]]
+    if len(hits) > 3:
+        lines.append(f"  ... and {len(hits) - 3} more")
+    return lines
+
+
+# What Claude Code keeps besides the transcripts: (name in ~/.claude, what it is).
+STORES = (
+    ("history.jsonl", "Every prompt you typed, in all projects. Kept until you delete it."),
+    ("file-history", "Copies of files from before Claude changed them. Removing them breaks /rewind for old sessions."),
+    ("paste-cache", "Long texts you pasted into prompts."),
+)
+
+
+def scan_stores(secret_scan):
+    items = []
+    for name, what in STORES:
+        p = CLAUDE_DIR / name
+        files, size, mtime = footprint(p)
+        if not size:
+            continue
+        hits = scan_secrets(p) if secret_scan else []
+        badge = f"{human(size):>7}  {fmt_date(mtime)}" + (f"  SECRETS:{len(hits)}" if hits else "")
+        detail = [f"Stored: {p}", what, f"{files} file{'' if files == 1 else 's'}, {human(size)}, last used {fmt_date(mtime)}"]
+        items.append(Item("store", str(p), str(p), badge, detail + (secret_lines(hits) if hits else []),
+                          risky=bool(hits), size=size))
+    return items
+
+
 def scan_sessions(projects, secret_scan):
+    return scan_transcripts(projects, secret_scan) + scan_stores(secret_scan)
+
+
+def scan_transcripts(projects, secret_scan):
     items = []
     if not SESSIONS_DIR.is_dir():
         return items
@@ -370,16 +557,7 @@ def scan_sessions(projects, secret_scan):
         if orig is None:
             guess = d.name.replace("-", "/")
             orig = guess if Path(guess).is_dir() else None
-        files, size, mtime = 0, 0, 0
-        for f in d.rglob("*"):
-            try:
-                st = f.stat()
-            except OSError:
-                continue
-            if f.is_file():
-                files += 1
-                size += st.st_size
-                mtime = max(mtime, st.st_mtime)
+        files, size, mtime = footprint(d)
         hits = scan_secrets(d) if secret_scan else []
         stale = orig is not None and not Path(orig).exists()
         badge = f"{human(size):>7}  {fmt_date(mtime)}"
@@ -391,14 +569,7 @@ def scan_sessions(projects, secret_scan):
             f"{files} files, {human(size)}, last used {fmt_date(mtime)}",
         ]
         if hits:
-            kinds = {}
-            for h in hits:
-                kinds[h.kind] = kinds.get(h.kind, 0) + 1
-            detail.append("Possible secrets: " + ", ".join(f"{k} x{v}" for k, v in kinds.items())
-                          + "  -> rotate them, then remove")
-            detail += [f"  {h.kind}  {h.file}:{h.line}  {h.redacted}" for h in hits[:3]]
-            if len(hits) > 3:
-                detail.append(f"  ... and {len(hits) - 3} more")
+            detail += secret_lines(hits)
         else:
             detail.append("Transcripts hold copies of every file Claude read in that project.")
         items.append(Item("session", str(d), orig or f"(unknown) {d.name}", badge, detail,
@@ -406,27 +577,34 @@ def scan_sessions(projects, secret_scan):
     return items
 
 
-def scan_settings(roots):
+def scan_settings(roots, cj=None, secret_scan=True):
     items, seen = [], set()
+
+    def add(f, make):
+        if f.is_file() and f not in seen:
+            seen.add(f)
+            item = make(f)
+            if item:
+                items.append(item)
+
     claude_dir = CLAUDE_DIR.resolve() if CLAUDE_DIR.exists() else CLAUDE_DIR
     for root in roots:
         root = Path(root).expanduser()
-        for dirpath, dirnames, _ in os.walk(root, onerror=lambda e: None):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
             skip = SKIP_DIRS | SKIP_ROOT_DIRS if dirpath == "/" else SKIP_DIRS
             dirnames[:] = [d for d in dirnames if d not in skip]
+            if ".mcp.json" in filenames:
+                add(Path(dirpath) / ".mcp.json", lambda f: mcp_json_item(f, as_dict(cj), secret_scan))
             if ".claude" in dirnames:
                 dirnames.remove(".claude")
                 cdir = Path(dirpath) / ".claude"
                 try:
-                    if cdir.resolve() == claude_dir:
-                        continue
+                    is_global = cdir.resolve() == claude_dir
                 except OSError:
                     continue
-                for name in ("settings.json", "settings.local.json"):
-                    f = cdir / name
-                    if f.is_file() and f not in seen:
-                        seen.add(f)
-                        items.append(settings_item(f))
+                if not is_global:           # ~/.claude/settings.json has its own category
+                    add(cdir / "settings.json", settings_item)
+                add(cdir / "settings.local.json", settings_item)
     items.sort(key=lambda i: i.key)
     return items
 
@@ -443,9 +621,43 @@ def settings_item(f):
     ]
     if (proj / ".git").exists() and not local:
         detail.append("Project is a git repo - check `git status` after removing.")
+    if local and f.parent == CLAUDE_DIR:
+        detail.append("Used only in sessions you start in your home folder itself.")
     detail += risks or ["No risky entries found."]
     badge = f"allow:{n_allow}" + ("  local" if local else "  shared")
     return Item("settings", str(f), f"{proj}  [{f.name}]", badge, detail, risky=bool(risks))
+
+
+def mcp_json_item(f, cj, secret_scan):
+    """A project's .mcp.json. Listing a server there does nothing until it is approved,
+    so it is risky when one is approved, or when the file holds a secret."""
+    data = load_json(f)
+    proj = f.parent
+    detail = [f"File: {f}", "Shared project file: may be committed to git (removing affects teammates)"]
+    title = f"{proj}  [{f.name}]"
+    if not isinstance(data, dict):
+        return Item("settings", str(f), title, "shared", detail + ["unreadable or invalid JSON"], risky=True)
+    servers = as_dict(data.get("mcpServers"))
+    if not servers:
+        return None
+    approvals = [as_dict(x) for x in (
+        load_json(GLOBAL_SETTINGS), load_json(proj / ".claude" / "settings.json"),
+        load_json(proj / ".claude" / "settings.local.json"), as_dict(cj.get("projects")).get(str(proj)))]
+    every = any(a.get("enableAllProjectMcpServers") is True for a in approvals)
+    yes = {n for a in approvals for n in str_list(a.get("enabledMcpjsonServers"))}
+    no = {n for a in approvals for n in str_list(a.get("disabledMcpjsonServers"))}
+    approved = [n for n in servers if (every or n in yes) and n not in no]
+    hits = scan_secrets(f) if secret_scan else []
+    if hits:
+        detail += secret_lines(hits)
+    for name, cfg in servers.items():
+        cfg = as_dict(cfg)
+        # Arguments and URL paths often hold keys: show only the program or the host.
+        host = re.match(r"^\w+://(?:[^/@?#]*@)?([^/?#]+)", str(cfg.get("url")))
+        runs = str(cfg.get("command") or (host.group(1) if host else "?"))
+        detail.append(f"MCP server {name}: {runs}" + ("  (approved, starts without asking)" if name in approved else ""))
+    badge = f"mcp:{len(servers)}  shared" + (f"  SECRETS:{len(hits)}" if hits else "")
+    return Item("settings", str(f), title, badge, detail, risky=bool(approved or hits))
 
 
 def scan_global(cj):
@@ -471,6 +683,9 @@ def scan_global(cj):
     if perms.get("defaultMode") == "bypassPermissions":
         items.append(Item("gmode", "bypassPermissions", "global default mode: bypassPermissions", "",
                           ["Claude never asks before acting. Removing restores normal prompts."], risky=True))
+    for path, title, detail, loosens in special_settings(g):
+        items.append(Item("gkey", ".".join(path), f"global {title}", "",
+                          [f"In {GLOBAL_SETTINGS}"] + detail, risky=loosens, path=path))
     for name, cfg in as_dict(cj.get("mcpServers")).items():
         cfg = as_dict(cfg)
         cmd = cfg.get("command") or cfg.get("url") or "?"
@@ -493,16 +708,23 @@ def scan_global(cj):
 
 
 def scan_all(roots, secret_scan=True):
-    cj = as_dict(load_json(CLAUDE_JSON))
+    cj = load_editable(CLAUDE_JSON)
+    broken = []
+    if cj is None:
+        broken.append(Item("broken", str(CLAUDE_JSON), f"{CLAUDE_JSON}  could not be read", "INVALID JSON",
+                           [f"File: {CLAUDE_JSON}", "This file could not be read as JSON.",
+                            "Trusted folders and user-wide MCP servers are NOT shown. Fix it, then scan again.",
+                            "claude-revoke will not change it as it is."], risky=True))
+        cj = {}
     projects = as_dict(cj.get("projects"))
     session_names = {d.name for d in SESSIONS_DIR.iterdir()} if SESSIONS_DIR.is_dir() else set()
     return [
         Category("Trusted projects", "Folders you trusted, with their auto-approve rules (~/.claude.json)",
-                 scan_trust(projects, session_names)),
-        Category("Session transcripts", "Saved conversations, incl. file contents (~/.claude/projects)",
+                 broken + scan_trust(projects, session_names)),
+        Category("Session transcripts", "Saved conversations, prompt history and file copies (~/.claude)",
                  scan_sessions(projects, secret_scan)),
-        Category("Project settings files", "Per-project .claude/settings*.json found on disk",
-                 scan_settings(roots)),
+        Category("Project settings files", "Per-project .claude/settings*.json and .mcp.json found on disk",
+                 scan_settings(roots, cj, secret_scan)),
         Category("Global settings", "Rules, extra dirs, hooks and MCP servers for every project",
                  scan_global(cj)),
     ]
@@ -510,17 +732,20 @@ def scan_all(roots, secret_scan=True):
 
 # --------------------------------------------------------------------------- actions
 def describe(it):
-    return {
+    return printable({
         "trust": f"Forget trusted project and its allow rules: {it.key}",
         "session": f"Quarantine transcripts ({human(it.size)}): {it.title}",
+        "store": f"Quarantine stored data ({human(it.size)}): {it.key}",
         "settings": f"Quarantine settings file: {it.key}",
         "gallow": f"Remove global allow rule: {it.key}",
         "gdir": f"Remove global extra directory: {it.key}",
         "ghooks": "Remove all global hooks",
         "gmode": "Remove bypassPermissions default mode",
+        "gkey": f"Remove {it.title}",
         "gmcp": f"Remove user-wide MCP server: {it.key}",
+        "broken": f"Nothing: {it.key} has to be fixed by hand first",
         "harden": "Add deny rules for SSH/AWS/GPG keys and .env/.pem files",
-    }[it.kind]
+    }[it.kind])
 
 
 def apply_plan(plan):
@@ -585,7 +810,9 @@ def apply_plan(plan):
     def change_global_settings(data, edit, say):
         perms = data.get("permissions")
         if not isinstance(perms, dict):
-            perms = data["permissions"] = {}
+            perms = {}
+            if by.get("harden"):
+                data["permissions"] = perms
         for kind, field_, what in (("gallow", "allow", "allow rule"),
                                    ("gdir", "additionalDirectories", "extra directory")):
             rules = as_list(perms.get(field_))
@@ -600,6 +827,14 @@ def apply_plan(plan):
         if by.get("gmode") and perms.get("defaultMode") == "bypassPermissions":
             edit(["permissions", "defaultMode"], set=perms.pop("defaultMode"))
             say("OK   removed bypassPermissions mode")
+        for it in by.get("gkey", []):
+            node = data
+            for k in it.path[:-1]:
+                node = as_dict(node.get(k))
+            ok, old = pop_entry(node, it.path[-1])
+            if ok:
+                edit(it.path, set=old)
+                say(f"OK   removed {it.title}")
         if by.get("harden"):
             deny = perms.get("deny")
             if not isinstance(deny, list):
@@ -609,13 +844,15 @@ def apply_plan(plan):
             edit(["permissions", "deny"], remove=added)
             say(f"OK   added {len(added)} deny rules")
 
+    for it in by.get("broken", []):
+        log.append(f"FAIL {it.key}: could not be read as JSON, left as it is. Fix it and run again.")
     if by.get("trust") or by.get("gmcp"):
         edit_json(CLAUDE_JSON, change_claude_json)
-    if any(by.get(k) for k in ("gallow", "gdir", "ghooks", "gmode", "harden")):
+    if any(by.get(k) for k in ("gallow", "gdir", "ghooks", "gmode", "gkey", "harden")):
         edit_json(GLOBAL_SETTINGS, change_global_settings)
 
     # moves into quarantine
-    for kind, sub in (("session", "sessions"), ("settings", "settings")):
+    for kind, sub in (("session", "sessions"), ("store", "stored"), ("settings", "settings")):
         for it in by.get(kind, []):
             src = Path(it.key)
             dest = qdir / sub / encode_path(it.key)
@@ -667,6 +904,23 @@ def put_back(data, e):
     return changed
 
 
+def merge_back(src, dest, dry_run):
+    """Move src's contents into the folder dest without overwriting anything. Returns (moved, kept)."""
+    moved = kept = 0
+    for child in sorted(src.iterdir()):
+        target = dest / child.name
+        if not os.path.lexists(target):
+            if not dry_run:
+                shutil.move(str(child), str(target))
+            moved += 1
+        elif child.is_dir() and target.is_dir() and not child.is_symlink():
+            m, k = merge_back(child, target, dry_run)
+            moved, kept = moved + m, kept + k
+        else:
+            kept += 1
+    return moved, kept
+
+
 def restore(qdir, dry_run=False):
     qdir = Path(qdir)
     if dry_run:
@@ -676,6 +930,24 @@ def restore(qdir, dry_run=False):
         sys.exit(f"No manifest.json in {qdir}")
     for m in reversed(as_list(manifest.get("moves"))):
         src, dest = Path(m["quarantined"]), Path(m["original"])
+        # Claude Code recreates its own folders and prompt history as soon as it runs
+        # again, so those are merged; nothing written since is ever overwritten.
+        if src.is_dir() and dest.is_dir():
+            moved, kept = merge_back(src, dest, dry_run)
+            print(("Would put " if dry_run else "OK   put ") + f"{moved} item(s) back into {dest}"
+                  + (f", {kept} newer one(s) kept (old copies stay in {src})" if kept else ""))
+            continue
+        if src.is_file() and dest.is_file() and dest.name == "history.jsonl":
+            if dry_run:
+                print(f"Would put the older entries back into {dest}")
+                continue
+            old = src.read_bytes()
+            if old and not old.endswith(b"\n"):
+                old += b"\n"
+            write_atomic(dest, old + dest.read_bytes())
+            src.unlink()
+            print(f"OK   put the older entries back into {dest}")
+            continue
         if dest.exists():
             print(f"SKIP {dest} already exists")
             continue
@@ -752,8 +1024,8 @@ def summarize(cats):
         if stale:
             what.append(f"{stale} stale")
         if risky:
-            # a transcript is risky exactly when secrets were found in it
-            what.append(f"{risky} with secrets" if all(i.kind == "session" for i in c.items)
+            # stored data is risky exactly when secrets were found in it
+            what.append(f"{risky} with secrets" if all(i.kind in ("session", "store") for i in c.items)
                         else f"{risky} risky")
         if what:
             bits.append(f"{c.name}: {', '.join(what)}")
@@ -1129,7 +1401,7 @@ def main():
                     help="where to look for project .claude/ folders (default: your home)")
     ap.add_argument("--accent", default=os.environ.get("CLAUDE_REVOKE_ACCENT", "blue"),
                     help="bar color from your terminal theme palette: 0-15 or a name like blue, bright-magenta")
-    ap.add_argument("--no-secret-scan", action="store_true", help="skip scanning transcripts for secrets")
+    ap.add_argument("--no-secret-scan", action="store_true", help="skip looking for secrets in transcripts, history and .mcp.json files")
     ap.add_argument("--pause", action="store_true",
                     help="wait for Enter before exiting (keeps a launcher-opened terminal window open)")
     ap.add_argument("--notify", action="store_true",

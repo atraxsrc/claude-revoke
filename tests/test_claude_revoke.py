@@ -465,6 +465,267 @@ class TestRestoreDryRun(FakeHome):
         self.assertTrue(moved.exists())
 
 
+class TestBroadRules(unittest.TestCase):
+    BROAD = [
+        "Bash", "Bash(*)", "Bash(:*)", "Bash(* --version)", "Monitor", "PowerShell(*)",
+        # runs any code
+        "Bash(python3:*)", "Bash(python3 *)", "Bash(python*)", "Bash(py*)", "Bash(python3.12 -c:*)",
+        "Bash(bash -c:*)", "Bash(node -e *)", "Bash(.venv/bin/python:*)", "Bash(npx:*)", "Bash(npm run:*)",
+        "Bash(npm:*)", "Bash(docker run --rm:*)", "Bash(docker:*)", "Bash(uv run *)", "Bash(git * main)",
+        "Bash(git -C:*)", "Bash(timeout 60:*)", "Bash(timeout 60 python3:*)", "Bash(FOO=1 bash:*)",
+        "Bash($HOME/bin/*)",
+        # root, deleting, network
+        "Bash(sudo:*)", "Bash(sudo apt install:*)", "Bash(rm -rf:*)", "Bash(rm:*)", "Bash(curl:*)",
+        "Bash(curl -X POST:*)", "Bash(ssh:*)",
+        # whole MCP server, whole disk, any site
+        "mcp__github", "mcp__github__*", "Read(//**)", "WebFetch(domain:*)",
+    ]
+    NARROW = [
+        "Bash(ls:*)", "Bash(ls*)", "Bash(git status:*)", "Bash(git log *)", "Bash(npm test)", "Bash(npm run build:*)",
+        "Bash(npm install:*)", "Bash(python3 scripts/check.py:*)", "Bash(python3 -m pytest:*)",
+        "Bash(python3 --version:*)", "Bash(sudo apt update)", "Bash(rm -rf node_modules)", "Bash(rm build/*)",
+        "Bash(curl https://api.example.com/*)", "Bash(docker ps:*)", "Bash(command -v:*)", "Bash(find:*)",
+        "Bash(grep:*)", "Bash(cargo build:*)", "mcp__github__get_issue", "mcp__github__get_*",
+        "Read(~/code/**)", "WebFetch(domain:example.com)", "WebSearch", "Bash()", "Bash(", "",
+    ]
+
+    def test_broad(self):
+        self.assertEqual([r for r in self.BROAD if not cr.is_broad(r)], [])
+
+    def test_narrow(self):
+        self.assertEqual([r for r in self.NARROW if cr.is_broad(r)], [])
+
+
+class TestMoreSecretKinds(FakeHome):
+    BODY = "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xYz5cD7eF9gH1jK3mN5pR7sT9vX2zA4bC6"
+    TOKENS = {
+        "GitHub token": "github" + "_pat_" + BODY[:22] + "_" + BODY[:59],
+        "Google API key": "AI" + "za" + BODY[:35],
+        "GitLab token": "gl" + "pat-" + BODY[:20],
+        "npm token": "np" + "m_" + BODY[:36],
+        "AWS key": "AS" + "IA" + "Q3EGH7KLMN5PRSTU",
+    }
+
+    def test_finds_each_kind_once(self):
+        for kind, tok in self.TOKENS.items():
+            # after an escaped newline, in quotes, and as KEY=value (which must not count twice)
+            for text in (f"a\n{tok}\nb", f'"{tok}"', f"TOKEN={tok}"):
+                with self.subTest(kind=kind, text=text[:12]):
+                    d = self.transcripts(json.dumps({"t": text}))
+                    hits = cr.scan_secrets(d)
+                    self.assertEqual([h.kind for h in hits], [kind])
+                    self.assertNotIn(tok, hits[0].redacted)
+
+    def test_ignores_lookalikes_inside_longer_text(self):
+        # e.g. base64 image data, which transcripts are full of
+        d = self.transcripts(*[json.dumps({"t": "Zm9v" + t + "Zm9v"}) for k, t in self.TOKENS.items()
+                               if k in ("Google API key", "AWS key", "npm token")])
+        self.assertEqual(cr.scan_secrets(d), [])
+
+    def test_cloudflare_beacon_id_is_public(self):
+        site = "95" + "41c07de2ab4f6890b1e3d5a7c9f024"
+        tag = "<script data-cf-beacon='{\"version\": \"2024.11.0\", \"token\": \"" + site + "\"}'></script>"
+        d = self.transcripts(json.dumps({"t": tag}), json.dumps({"t": "beacon token: " + site}))
+        self.assertEqual(cr.scan_secrets(d), [])
+        d = self.transcripts(json.dumps({"t": tag + " password=" + PW}))
+        self.assertEqual(len(cr.scan_secrets(d)), 1, "only the beacon ID itself is skipped")
+
+    def test_scans_saved_tool_output_too(self):
+        d = self.transcripts('{"t":"hello"}')
+        out = d / "sess" / "tool-results" / "out.txt"
+        out.parent.mkdir(parents=True)
+        out.write_text("line\nGH " + GH + "\n")
+        self.assertEqual([(h.file, h.line) for h in cr.scan_secrets(d)], [("sess/tool-results/out.txt", 2)])
+
+
+class TestStoredData(FakeHome):
+    """Prompt history, file copies and pastes that Claude Code keeps outside the transcripts."""
+
+    def setUp(self):
+        super().setUp()
+        self.history = cr.CLAUDE_DIR / "history.jsonl"
+        self.history.write_text('{"display":"old ' + GH + '"}\n')
+        self.history.chmod(0o600)
+        self.fh = cr.CLAUDE_DIR / "file-history" / "s1"
+        self.fh.mkdir(parents=True)
+        (self.fh / "a@v1").write_text("clean\n")
+
+    def stores(self, **kw):
+        return {Path(i.key).name: i for i in cr.scan_sessions({}, kw.get("secret_scan", True)) if i.kind == "store"}
+
+    def test_lists_what_exists(self):
+        got = self.stores()
+        self.assertEqual(sorted(got), ["file-history", "history.jsonl"])
+        self.assertTrue(got["history.jsonl"].risky)
+        self.assertIn("SECRETS:1", got["history.jsonl"].badge)
+        self.assertFalse(got["file-history"].risky)
+        self.assertFalse(any(i.selected or i.stale for i in got.values()))
+        self.assertFalse(any(GH in line for line in got["history.jsonl"].detail))
+        self.assertFalse(self.stores(secret_scan=False)["history.jsonl"].risky)
+
+    def test_summary_says_with_secrets(self):
+        cats = cr.scan_all([self.home])
+        self.assertEqual(cr.summarize(cats), "Session transcripts: 1 with secrets")
+
+    def test_restore_joins_history_written_since(self):
+        old = self.history.read_text()
+        cr.apply_plan(list(self.stores().values()))
+        self.assertFalse(self.history.exists())
+        self.history.write_text('{"display":"new"}\n')
+        self.history.chmod(0o600)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cr.restore(self.latest_quarantine(), dry_run=True)
+        self.assertEqual(self.history.read_text(), '{"display":"new"}\n')
+        self.restore_latest()
+        self.assertEqual(self.history.read_text(), old + '{"display":"new"}\n')
+        self.assertEqual(mode(self.history), 0o600)
+        self.restore_latest()       # a second restore must not duplicate anything
+        self.assertEqual(self.history.read_text(), old + '{"display":"new"}\n')
+
+    def test_restore_merges_folders_without_overwriting(self):
+        cr.apply_plan(list(self.stores().values()))
+        self.fh.mkdir(parents=True)
+        (self.fh / "a@v1").write_text("newer\n")
+        q = next((self.latest_quarantine() / "stored").glob("*file-history"))
+        (q / "s1" / "b@v1").write_text("b\n")
+        (q / "s2").mkdir()
+        (q / "s2" / "c@v1").write_text("c\n")
+        self.restore_latest()
+        self.assertEqual((self.fh / "a@v1").read_text(), "newer\n")
+        self.assertEqual((self.fh / "b@v1").read_text(), "b\n")
+        self.assertEqual((self.fh.parent / "s2" / "c@v1").read_text(), "c\n")
+        self.assertEqual((q / "s1" / "a@v1").read_text(), "clean\n", "the clashing old copy stays in quarantine")
+
+
+class TestMcpJson(FakeHome):
+    def mcp_item(self, cj=None):
+        items = [i for i in cr.scan_settings([self.home], cj) if i.key.endswith(".mcp.json")]
+        return items[0] if items else None
+
+    def servers(self, **extra):
+        self.write("app/.mcp.json", {"mcpServers": {"db": {"command": "npx", "args": ["--key", GH], **extra},
+                                                    "web": {"url": "https://x.example/mcp?k=" + PW}}})
+
+    def test_unapproved_servers_are_listed_but_not_risky(self):
+        self.write("app/.mcp.json", {"mcpServers": {"db": {"command": "npx"}}})
+        it = self.mcp_item()
+        self.assertFalse(it.risky)
+        self.assertIn("mcp:1", it.badge)
+
+    def test_approved_in_any_place_is_risky(self):
+        self.write("app/.mcp.json", {"mcpServers": {"db": {"command": "npx"}}})
+        proj = str(self.home / "app")
+        one = {"enabledMcpjsonServers": ["db"]}
+        self.assertTrue(self.mcp_item({"projects": {proj: one}}).risky)
+        for rel in ("app/.claude/settings.local.json", ".claude/settings.json"):
+            for data in (one, {"enableAllProjectMcpServers": True}):
+                with self.subTest(rel=rel, data=data):
+                    p = self.write(rel, data)
+                    self.assertTrue(self.mcp_item().risky)
+                    p.write_text(json.dumps({**data, "disabledMcpjsonServers": ["db"]}))
+                    self.assertFalse(self.mcp_item().risky)
+                    p.unlink()
+
+    def test_secrets_inside_are_risky_and_never_printed(self):
+        self.servers()
+        it = self.mcp_item()
+        self.assertTrue(it.risky)
+        self.assertIn("SECRETS:", it.badge)
+        text = "\n".join(it.detail)
+        self.assertNotIn(GH, text)
+        self.assertNotIn(PW, text)
+        self.assertIn("x.example", text)
+
+    def test_odd_and_empty_files(self):
+        self.write("app/.mcp.json", {"mcpServers": {}})
+        self.assertIsNone(self.mcp_item())
+        self.write("app/.mcp.json", {"mcpServers": {"a": 1, "b": None}})
+        self.assertIsNotNone(self.mcp_item())
+        (self.home / "app/.mcp.json").write_text("{")
+        self.assertTrue(self.mcp_item().risky)
+
+    def test_control_characters_from_a_cloned_repo_are_not_printed(self):
+        self.write("app/.mcp.json", {"mcpServers": {"x\x1b[2J": {"command": "\x1b]0;hi\x07"}}})
+        self.assertNotRegex("\n".join(self.mcp_item().detail).replace("\n", ""), r"[\x00-\x1f]")
+
+    def test_round_trip(self):
+        self.servers()
+        p = self.home / "app/.mcp.json"
+        before = p.read_text()
+        cr.apply_plan([self.mcp_item()])
+        self.assertFalse(p.exists())
+        self.restore_latest()
+        self.assertEqual(p.read_text(), before)
+
+
+class TestMoreSettings(FakeHome):
+    DATA = {
+        "autoMode": {"allow": ["$defaults", "Deploying is fine"], "soft_deny": ["$defaults", "No terraform"]},
+        "sandbox": {"enabled": True, "excludedCommands": ["docker *"],
+                    "network": {"allowAllUnixSockets": True, "allowedDomains": ["github.com"]}},
+        "enabledPlugins": {"on.x@m": True, "off@m": False},
+        "statusLine": {"type": "command", "command": "~/bin/line.sh"},
+        "apiKeyHelper": "/bin/key",
+        "enableAllProjectMcpServers": True,
+    }
+
+    def items(self):
+        return {".".join(i.path): i for i in cr.scan_global({}) if i.kind == "gkey"}
+
+    def test_global_items(self):
+        self.write(".claude/settings.json", self.DATA)
+        got = self.items()
+        self.assertEqual({k for k, i in got.items() if i.risky},
+                         {"autoMode.allow", "sandbox.excludedCommands", "sandbox.network.allowAllUnixSockets",
+                          "enableAllProjectMcpServers"})
+        self.assertEqual({k for k, i in got.items() if not i.risky},
+                         {"enabledPlugins.on.x@m", "statusLine", "apiKeyHelper"})
+        self.assertFalse(any(i.selected for i in got.values()))
+
+    def test_harmless_values_are_not_listed(self):
+        self.write(".claude/settings.json", {
+            "autoMode": {"allow": ["$defaults"]}, "enableAllProjectMcpServers": False, "statusLine": None,
+            "sandbox": {"excludedCommands": [], "network": {"allowAllUnixSockets": False}}, "enabledPlugins": [1]})
+        self.assertEqual(self.items(), {})
+
+    def test_apply_and_restore(self):
+        self.write(".claude/settings.json", self.DATA, perms=0o600)
+        cr.apply_plan(list(self.items().values()))
+        left = cr.load_json(cr.GLOBAL_SETTINGS)
+        self.assertEqual(left["autoMode"], {"soft_deny": ["$defaults", "No terraform"]})
+        self.assertEqual(left["sandbox"], {"enabled": True, "network": {"allowedDomains": ["github.com"]}})
+        self.assertEqual(left["enabledPlugins"], {"off@m": False})
+        self.assertNotIn("statusLine", left)
+        self.restore_latest()
+        self.assertEqual(cr.load_json(cr.GLOBAL_SETTINGS), self.DATA)
+
+    def test_project_files_name_the_same_risks(self):
+        risks = "\n".join(cr.analyze_settings(self.DATA)[0])
+        for word in ("docker *", "allowAllUnixSockets", "on.x@m", "~/bin/line.sh", "/bin/key"):
+            self.assertIn(word, risks)
+        self.assertNotIn("off@m", risks)
+        self.assertNotIn("Deploying", risks)    # Claude Code ignores autoMode in project files
+
+    def test_local_settings_in_the_global_folder_are_listed(self):
+        self.write(".claude/settings.json", {})
+        self.write(".claude/settings.local.json", {"permissions": {"allow": ["Bash(*)"]}})
+        self.assertEqual(self.settings_keys(), [".claude/settings.local.json"])
+        it, = cr.scan_settings([self.home])
+        self.assertTrue(it.risky)
+        self.assertTrue(any("home folder" in d for d in it.detail), it.detail)
+
+
+class TestInvalidClaudeJson(FakeHome):
+    def test_scan_warns_and_apply_refuses(self):
+        cr.CLAUDE_JSON.write_text("{oops")
+        it, = cr.scan_all([self.home])[0].items
+        self.assertTrue(it.risky)
+        self.assertIn("INVALID JSON", it.badge)
+        log = cr.apply_plan([it])
+        self.assertTrue(any(l.startswith("FAIL") for l in log), log)
+        self.assertEqual(cr.CLAUDE_JSON.read_text(), "{oops")
+
+
 class TestPauseFlag(FakeHome):
     """--pause keeps a launcher-opened terminal window open until Enter is pressed."""
 
